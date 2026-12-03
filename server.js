@@ -7,21 +7,65 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// Token de acesso: se PROXY_TOKEN estiver definido, toda chamada precisa de
+// "Authorization: Bearer <PROXY_TOKEN>" (a edge function manda RAILWAY_PROXY_TOKEN).
+// Sem PROXY_TOKEN o proxy continua aberto, como antes.
+app.use((req, res, next) => {
+            const expected = process.env.PROXY_TOKEN || '';
+            if (!expected) return next();
+            const got = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+            if (got !== expected) return res.status(401).json({ success: false, error: 'Nao autorizado' });
+            next();
+});
+
 const PORT = process.env.PORT || 3000;
 const INTER_BASE = 'cdpj.partners.bancointer.com.br';
 
-function getAgent() {
-            const certB64 = process.env.INTER_CERT_B64 || '';
-            const keyB64 = process.env.INTER_KEY_B64 || '';
-            const cert = certB64.includes('-----') ? certB64 : Buffer.from(certB64, 'base64').toString('utf8');
-            const key = keyB64.includes('-----') ? keyB64 : Buffer.from(keyB64, 'base64').toString('utf8');
-            return new https.Agent({ cert, key, rejectUnauthorized: true });
+// =============================================================
+// Várias contas Inter no mesmo proxy
+// =============================================================
+// Cada conta tem seu próprio conjunto de credenciais (certificado, chave, client id/secret),
+// escolhido pelo header "X-Inter-Conta" que a edge function manda.
+//   - sem header ou "apus"  -> INTER_CERT_B64, INTER_KEY_B64, INTER_CLIENT_ID, INTER_CLIENT_SECRET (como sempre foi)
+//   - "domma"               -> INTER_DOMMA_CERT_B64, INTER_DOMMA_KEY_B64, INTER_DOMMA_CLIENT_ID, INTER_DOMMA_CLIENT_SECRET
+//   - qualquer outra "xyz"  -> INTER_XYZ_* (mesmo padrão)
+const CONTA_PADRAO = 'apus';
+
+function contaDe(req) {
+            const raw = String(req.get('x-inter-conta') || req.query.conta || '').trim().toLowerCase();
+            if (!raw) return CONTA_PADRAO;
+            // valor estranho vira um nome que nao existe: credsDe recusa com mensagem clara
+            return /^[a-z0-9_]{1,30}$/.test(raw) ? raw : 'invalida';
 }
 
-async function getToken(scope) {
-            const agent = getAgent();
-            const clientId = process.env.INTER_CLIENT_ID;
-            const clientSecret = process.env.INTER_CLIENT_SECRET;
+function credsDe(conta) {
+            const prefix = (!conta || conta === CONTA_PADRAO) ? 'INTER_' : 'INTER_' + conta.toUpperCase() + '_';
+            const creds = {
+                            certB64: process.env[prefix + 'CERT_B64'] || '',
+                            keyB64: process.env[prefix + 'KEY_B64'] || '',
+                            clientId: process.env[prefix + 'CLIENT_ID'] || '',
+                            clientSecret: process.env[prefix + 'CLIENT_SECRET'] || '',
+            };
+            if (!creds.certB64 || !creds.keyB64 || !creds.clientId || !creds.clientSecret) {
+                            throw new Error('Conta Inter "' + (conta || CONTA_PADRAO) + '" nao configurada no proxy (faltam variaveis ' + prefix + 'CERT_B64 / KEY_B64 / CLIENT_ID / CLIENT_SECRET)');
+            }
+            return creds;
+}
+
+const agents = {};
+function getAgent(conta) {
+            const key = conta || CONTA_PADRAO;
+            if (agents[key]) return agents[key];
+            const { certB64, keyB64 } = credsDe(key);
+            const cert = certB64.includes('-----') ? certB64 : Buffer.from(certB64, 'base64').toString('utf8');
+            const pkey = keyB64.includes('-----') ? keyB64 : Buffer.from(keyB64, 'base64').toString('utf8');
+            agents[key] = new https.Agent({ cert, key: pkey, rejectUnauthorized: true });
+            return agents[key];
+}
+
+async function getToken(scope, conta) {
+            const agent = getAgent(conta);
+            const { clientId, clientSecret } = credsDe(conta);
             const body = querystring.stringify({
                             client_id: clientId,
                             client_secret: clientSecret,
@@ -55,8 +99,8 @@ async function getToken(scope) {
             });
 }
 
-async function interRequest(method, path, token, body) {
-            const agent = getAgent();
+async function interRequest(method, path, token, body, conta) {
+            const agent = getAgent(conta);
             const bodyStr = body ? JSON.stringify(body) : null;
             return new Promise((resolve, reject) => {
                             const headers = {
@@ -83,21 +127,22 @@ async function interRequest(method, path, token, body) {
 
 // GET /health
 app.get('/health', async (req, res) => {
-            const result = { status: 'ok', cert: false, oauth_pix: false, oauth_extrato: false, oauth_boleto: false };
-            try { getAgent(); result.cert = true; } catch (e) { result.cert_error = e.message; }
-            try { await getToken('pagamento-pix.write'); result.oauth_pix = true; } catch (e) { result.oauth_pix_error = e.message; }
-            try { await getToken('extrato.read'); result.oauth_extrato = true; } catch (e) { result.oauth_extrato_error = e.message; }
-            try { await getToken('pagamento-boleto.write'); result.oauth_boleto = true; } catch (e) { result.oauth_boleto_error = e.message; }
+            const contaInter = contaDe(req);
+            const result = { status: 'ok', conta: contaInter, cert: false, oauth_pix: false, oauth_extrato: false, oauth_boleto: false };
+            try { getAgent(contaInter); result.cert = true; } catch (e) { result.cert_error = e.message; }
+            try { await getToken('pagamento-pix.write', contaInter); result.oauth_pix = true; } catch (e) { result.oauth_pix_error = e.message; }
+            try { await getToken('extrato.read', contaInter); result.oauth_extrato = true; } catch (e) { result.oauth_extrato_error = e.message; }
+            try { await getToken('pagamento-boleto.write', contaInter); result.oauth_boleto = true; } catch (e) { result.oauth_boleto_error = e.message; }
             res.json(result);
 });
 
 // GET /diagnostics - try many path variants to find the right one
 app.get('/diagnostics', async (req, res) => {
+            const contaInter = contaDe(req);
             const results = {};
-            const cnpj = (process.env.INTER_CLIENT_ID || '').substring(0, 14);
-
+            
             try {
-                            const tokenExt = await getToken('extrato.read');
+                            const tokenExt = await getToken('extrato.read', contaInter);
                             const pathsToTest = [
                                                 '/banking/v3/saldo',
                                                 '/banking/v2/saldo',
@@ -107,13 +152,13 @@ app.get('/diagnostics', async (req, res) => {
                                                 '/open-banking/v3/saldo',
                                             ];
                             for (const p of pathsToTest) {
-                                                const r = await interRequest('GET', p, tokenExt, null);
+                                                const r = await interRequest('GET', p, tokenExt, null, contaInter);
                                                 results['GET ' + p] = { status: r.status, body: r.body.substring(0, 200) };
                             }
             } catch (e) { results.extrato_error = e.message; }
 
             try {
-                            const tokenPix = await getToken('pagamento-pix.write');
+                            const tokenPix = await getToken('pagamento-pix.write', contaInter);
                             const testBody = { valor: 0.01, destinatario: { tipo: 'CHAVE', chave: process.env.INTER_PIX_KEY || '09.483.480/0001-20' }, descricao: 'diag' };
                             const pixPaths = [
                                                 '/banking/v2/pix/pagamento',
@@ -123,7 +168,7 @@ app.get('/diagnostics', async (req, res) => {
                                                 '/pagamento-pix/v3/pix/pagamento',
                                             ];
                             for (const p of pixPaths) {
-                                                const r = await interRequest('POST', p, tokenPix, testBody);
+                                                const r = await interRequest('POST', p, tokenPix, testBody, contaInter);
                                                 results['POST ' + p] = { status: r.status, body: r.body.substring(0, 200) };
                             }
             } catch (e) { results.pix_error = e.message; }
@@ -137,9 +182,10 @@ app.get('/diagnostics', async (req, res) => {
 // 2026-08-06: /banking/v2/pagamento is the right path (returns 400 field
 // validation instead of 404/405 like the other candidates).
 app.get('/diagnostics/boleto', async (req, res) => {
+            const contaInter = contaDe(req);
             const results = {};
             try {
-                            const token = await getToken('pagamento-boleto.write');
+                            const token = await getToken('pagamento-boleto.write', contaInter);
                             const hoje = new Date().toISOString().split('T')[0];
                             const testBody = {
                                                 codBarra: '00000000000000000000000000000000000000000000',
@@ -159,7 +205,7 @@ app.get('/diagnostics/boleto', async (req, res) => {
                                                 '/banking/v2/boleto/pagamento',
                                             ];
                             for (const p of boletoPaths) {
-                                                const r = await interRequest('POST', p, token, testBody);
+                                                const r = await interRequest('POST', p, token, testBody, contaInter);
                                                 results['POST ' + p] = { status: r.status, body: r.body.substring(0, 400) };
                             }
             } catch (e) { results.boleto_error = e.message; }
@@ -181,6 +227,7 @@ const BOLETO_PAY_PATHS = [
 // POST /boleto/pay - used by Supabase edge function inter-api (action "boleto-pay")
 // Expects: { linhaDigitavel | codigoBarras, valor (centavos) | valorReais, dataVencimento?, descricao? }
 app.post('/boleto/pay', async (req, res) => {
+            const contaInter = contaDe(req);
             console.log('[boleto/pay] received body:', JSON.stringify(req.body));
             try {
                             const body = req.body || {};
@@ -197,7 +244,7 @@ app.post('/boleto/pay', async (req, res) => {
                             if (!valorNum) return res.status(400).json({ error: 'valor e obrigatorio' });
 
                 console.log('[boleto/pay] getting token...');
-                            const token = await getToken('pagamento-boleto.write');
+                            const token = await getToken('pagamento-boleto.write', contaInter);
                             console.log('[boleto/pay] token ok, calling Inter API...');
 
                 const boletoBody = {
@@ -214,7 +261,7 @@ app.post('/boleto/pay', async (req, res) => {
                             let lastPath = null;
                             for (const p of BOLETO_PAY_PATHS) {
                                                 lastPath = p;
-                                                result = await interRequest('POST', p, token, boletoBody);
+                                                result = await interRequest('POST', p, token, boletoBody, contaInter);
                                                 console.log('[boleto/pay]', p, 'status:', result.status, 'body:', result.body.substring(0, 300));
                                                 if (result.status !== 404 && result.status !== 405) break;
                             }
@@ -239,9 +286,10 @@ app.post('/boleto/pay', async (req, res) => {
 // intentionally fake/nonexistent bank account, so Inter should reject it with a
 // data/account validation error instead of transferring real money.
 app.get('/diagnostics/transferencia', async (req, res) => {
+            const contaInter = contaDe(req);
                 const results = {};
                 try {
-                                    const token = await getToken('pagamento-pix.write');
+                                    const token = await getToken('pagamento-pix.write', contaInter);
                                     const testBody = {
                                                             valor: 0.01,
                                                             destinatario: {
@@ -255,7 +303,7 @@ app.get('/diagnostics/transferencia', async (req, res) => {
                                                                         },
                                                             descricao: 'diagnostics - nao processar'
                                     };
-                                    const r = await interRequest('POST', '/banking/v2/pix', token, testBody);
+                                    const r = await interRequest('POST', '/banking/v2/pix', token, testBody, contaInter);
                                     results['POST /banking/v2/pix'] = { status: r.status, body: r.body.substring(0, 1200) };
                 } catch (e) { results.transferencia_error = e.message; }
                 res.json(results);
@@ -267,6 +315,7 @@ app.get('/diagnostics/transferencia', async (req, res) => {
 // os dados bancarios do favorecido em vez de uma chave. Expects:
 // { banco, agencia, conta, tipoConta?, cpfCnpjFavorecido, nomeFavorecido, valor (centavos) | valorReais, descricao? }
 app.post('/transferencia/pay', async (req, res) => {
+            const contaInter = contaDe(req);
             console.log('[transferencia/pay] received body:', JSON.stringify(req.body));
             try {
                             const body = req.body || {};
@@ -288,7 +337,7 @@ app.post('/transferencia/pay', async (req, res) => {
                             if (!valorNum) return res.status(400).json({ error: 'valor e obrigatorio' });
 
                 console.log('[transferencia/pay] getting token...');
-                            const token = await getToken('pagamento-pix.write');
+                            const token = await getToken('pagamento-pix.write', contaInter);
                             console.log('[transferencia/pay] token ok, calling Inter API (via Pix - dados bancarios)...');
 
                 const transfBody = {
@@ -305,7 +354,7 @@ app.post('/transferencia/pay', async (req, res) => {
                                     descricao
                 };
 
-                const result = await interRequest('POST', '/banking/v2/pix', token, transfBody);
+                const result = await interRequest('POST', '/banking/v2/pix', token, transfBody, contaInter);
                             console.log('[transferencia/pay] /banking/v2/pix status:', result.status, 'body:', result.body.substring(0, 300));
 
                 let parsed;
@@ -320,6 +369,7 @@ app.post('/transferencia/pay', async (req, res) => {
 // POST /pix/pay - used by Supabase edge function inter-api (action "pix-pay")
 // Expects: { chave | chavePix, tipoChave | tipoConta, valor (centavos) | valorReais, descricao?, nomeDestinatario? }
 app.post('/pix/pay', async (req, res) => {
+            const contaInter = contaDe(req);
             console.log('[pix/pay] received body:', JSON.stringify(req.body));
             try {
                         const body = req.body || {};
@@ -331,7 +381,7 @@ app.post('/pix/pay', async (req, res) => {
                         if (!chave) return res.status(400).json({ error: 'chave pix e obrigatoria' });
                         if (!valorNum) return res.status(400).json({ error: 'valor e obrigatorio' });
                         console.log('[pix/pay] getting token...');
-                        const token = await getToken('pagamento-pix.write');
+                        const token = await getToken('pagamento-pix.write', contaInter);
                         console.log('[pix/pay] token ok, calling Inter API (via Pix - chave)...');
                         const pixBody = {
                                     valor: parseFloat(valorNum.toFixed(2)),
@@ -341,7 +391,7 @@ app.post('/pix/pay', async (req, res) => {
                                                 chave: chave
                                     }
                         };
-                        const result = await interRequest('POST', '/banking/v2/pix', token, pixBody);
+                        const result = await interRequest('POST', '/banking/v2/pix', token, pixBody, contaInter);
                         console.log('[pix/pay] /banking/v2/pix status:', result.status, 'body:', result.body.substring(0, 300));
                         let parsed;
                         try { parsed = JSON.parse(result.body); } catch (e) { parsed = { raw: result.body }; }
@@ -354,14 +404,15 @@ app.post('/pix/pay', async (req, res) => {
 
 // GET /saldo - consulta o saldo da conta corrente no Inter
 app.get('/saldo', async (req, res) => {
+            const contaInter = contaDe(req);
               try {
-                              const token = await getToken('extrato.read');
+                              const token = await getToken('extrato.read', contaInter);
                               const params = querystring.stringify({
                                                 dataSaldo: req.query.dataSaldo || new Date().toISOString().split('T')[0]
                               });
-                              let result = await interRequest('GET', '/banking/v2/saldo?' + params, token, null);
+                              let result = await interRequest('GET', '/banking/v2/saldo?' + params, token, null, contaInter);
                               if (result.status === 404 || result.status === 405) {
-                                                result = await interRequest('GET', '/banking/v3/saldo?' + params, token, null);
+                                                result = await interRequest('GET', '/banking/v3/saldo?' + params, token, null, contaInter);
                               }
                               let parsed;
                               try { parsed = JSON.parse(result.body); } catch (e) { parsed = { raw: result.body }; }
@@ -373,15 +424,16 @@ app.get('/saldo', async (req, res) => {
 
 // GET /extrato
 app.get('/extrato', async (req, res) => {
+            const contaInter = contaDe(req);
             try {
-                            const token = await getToken('extrato.read');
+                            const token = await getToken('extrato.read', contaInter);
                             const params = querystring.stringify({
                                                 dataInicio: req.query.dataInicio || new Date(Date.now() - 30*24*60*60*1000).toISOString().split('T')[0],
                                                 dataFim: req.query.dataFim || new Date().toISOString().split('T')[0],
                                                 pagina: req.query.pagina || 0,
                                                 tamanhoPagina: req.query.tamanhoPagina || 50
                             });
-                            const result = await interRequest('GET', '/banking/v2/extrato?' + params, token, null);
+                            const result = await interRequest('GET', '/banking/v2/extrato?' + params, token, null, contaInter);
                             let parsed;
                             try { parsed = JSON.parse(result.body); } catch (e) { parsed = { raw: result.body }; }
                             return res.status(result.status).json(parsed);
@@ -392,17 +444,18 @@ app.get('/extrato', async (req, res) => {
 
 // POST /inter - original action-based route (backward compatibility)
 app.post('/inter', async (req, res) => {
+            const contaInter = contaDe(req);
             try {
                             const { action, ...params } = req.body || {};
                             if (action === 'extrato') {
-                                                const token = await getToken('extrato.read');
+                                                const token = await getToken('extrato.read', contaInter);
                                 const qParams = querystring.stringify({
                                                         dataInicio: params.dataInicio || new Date(Date.now() - 30*24*60*60*1000).toISOString().split('T')[0],
                                                         dataFim: params.dataFim || new Date().toISOString().split('T')[0],
                                                         pagina: params.pagina || 0,
                                                         tamanhoPagina: params.tamanhoPagina || 50
                                 });
-                                                const result = await interRequest('GET', '/banking/v2/extrato?' + qParams, token, null);
+                                                const result = await interRequest('GET', '/banking/v2/extrato?' + qParams, token, null, contaInter);
                                                 let parsed;
                                                 try { parsed = JSON.parse(result.body); } catch (e) { parsed = { raw: result.body }; }
                                                 return res.status(result.status).json(parsed);
@@ -423,10 +476,11 @@ app.listen(PORT, () => console.log('inter-proxy listening on port ' + PORT));
 const PIX_STATUS_PATHS = ['/banking/v2/pix/', '/banking/v2/pix/pagamento/'];
 async function handlePixStatus(req, res) {
             try {
-                        const token = await getToken('pagamento-pix.write');
+                        const contaInter = contaDe(req);
+                        const token = await getToken('pagamento-pix.write', contaInter);
                         let lastResult = null;
                         for (const base of PIX_STATUS_PATHS) {
-                                    lastResult = await interRequest('GET', base + encodeURIComponent(req.params.id), token, null);
+                                    lastResult = await interRequest('GET', base + encodeURIComponent(req.params.id), token, null, contaInter);
                                     if (lastResult.status !== 404 && lastResult.status !== 405) break;
                         }
                         if (!lastResult || lastResult.status === 404 || lastResult.status === 405) {
@@ -446,11 +500,12 @@ app.get('/transferencia/status/:id', handlePixStatus);
 // Consulta o status de um pagamento de boleto pelo codigoSolicitacao retornado em /boleto/pay.
 const BOLETO_STATUS_PATHS = ['/banking/v2/pagamento/', '/banking/v2/pagamento/pagamento/'];
 app.get('/boleto/status/:id', async (req, res) => {
+            const contaInter = contaDe(req);
             try {
-                        const token = await getToken('pagamento-boleto.write');
+                        const token = await getToken('pagamento-boleto.write', contaInter);
                         let lastResult = null;
                         for (const base of BOLETO_STATUS_PATHS) {
-                                    lastResult = await interRequest('GET', base + encodeURIComponent(req.params.id), token, null);
+                                    lastResult = await interRequest('GET', base + encodeURIComponent(req.params.id), token, null, contaInter);
                                     if (lastResult.status !== 404 && lastResult.status !== 405) break;
                         }
                         if (!lastResult || lastResult.status === 404 || lastResult.status === 405) {
